@@ -1,5 +1,7 @@
 # utility-cli-pack
 
+> Six practical CLIs for HTML, MP4, audio, sprites, color palettes, and GLB models. AI-assisted development.
+
 日常の制作作業で使う、小さな単一ファイルCLIを6本まとめたものです。
 どれも「ローカルファイルを1つ調べて、結果を人間向け表示かJSONで返す」
 形にそろえてあり、終了コードで合否が分かります。
