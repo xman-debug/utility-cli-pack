@@ -1,0 +1,200 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        fail("引数が不正です。--help を参照してください", 2)
+
+
+def fail(message, code=1):
+    if "--json" in sys.argv:
+        print(json.dumps({"error": message}, ensure_ascii=False))
+    else:
+        print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+import base64
+import itertools
+import math
+import re
+import struct
+
+SUPPORTED = set("""
+EXT_texture_webp GODOT_single_root KHR_animation_pointer KHR_lights_punctual
+KHR_materials_emissive_strength KHR_materials_pbrSpecularGlossiness
+KHR_materials_unlit KHR_node_visibility KHR_texture_basisu KHR_texture_transform
+OMI_collider OMI_physics_body OMI_physics_shape
+""".split())
+
+
+def read_glb(path):
+    size = path.stat().st_size
+    with path.open("rb") as f:
+        magic, version, total, length, kind = struct.unpack("<4sIII4s", f.read(20))
+        if (magic != b"glTF" or version != 2 or total != size or kind != b"JSON"
+                or length % 4 or length > min(size-20, 64 << 20)):
+            raise ValueError
+        doc = json.loads(f.read(length).decode("utf-8"))
+        if doc["asset"]["version"] != "2.0":
+            raise ValueError
+        while f.tell() < size:
+            length, kind = struct.unpack("<I4s", f.read(8))
+            if length % 4 or kind == b"JSON" or f.tell()+length > size:
+                raise ValueError
+            f.seek(length, 1)
+    return doc
+
+
+def at(items, index):
+    if type(index) is not int or index < 0:
+        raise ValueError
+    return items[index]
+
+
+def transform(node):
+    if "matrix" in node:
+        m = node["matrix"]
+        return [m[i::4] for i in range(4)]
+    x, y, z, w = node.get("rotation", [0,0,0,1])
+    rot = [[1-2*(y*y+z*z), 2*(x*y-z*w), 2*(x*z+y*w)],
+           [2*(x*y+z*w), 1-2*(x*x+z*z), 2*(y*z-x*w)],
+           [2*(x*z-y*w), 2*(y*z+x*w), 1-2*(x*x+y*y)]]
+    scale = node.get("scale", [1]*3)
+    offset = node.get("translation", [0]*3)
+    return [[v*s for v,s in zip(row, scale)]+[t]
+            for row,t in zip(rot, offset)] + [[0,0,0,1]]
+
+
+def dot(a, b):
+    return sum(x*y for x,y in zip(a,b))
+
+
+def dimensions(doc, boxes):
+    nodes = doc.get("nodes", [])
+    identity = transform({})
+    if doc.get("scenes"):
+        roots = at(doc["scenes"], doc.get("scene", 0)).get("nodes", [])
+    else:
+        children = {i for node in nodes for i in node.get("children", [])}
+        roots = set(range(len(nodes))) - children
+        if nodes and not roots:
+            raise ValueError
+    stack = [(i, identity) for i in roots]
+    seen, instances = set(), []
+    while stack:
+        i, parent = stack.pop()
+        if i in seen:
+            raise ValueError
+        seen.add(i)
+        node = at(nodes, i)
+        cols = list(zip(*transform(node)))
+        world = [[dot(row, col) for col in cols] for row in parent]
+        if "mesh" in node:
+            instances.append((at(boxes, node["mesh"]), world))
+        stack.extend((j, world) for j in node.get("children", []))
+    if not nodes and not doc.get("scenes"):
+        instances = [(box, identity) for box in boxes]
+    low, high = [math.inf]*3, [-math.inf]*3
+    for mesh, matrix in instances:
+        for bounds in mesh:
+            if bounds is None:
+                return None
+            for corner in itertools.product(*bounds):
+                for k, row in enumerate(matrix[:3]):
+                    value = dot(row, (*corner, 1))
+                    low[k], high[k] = min(value, low[k]), max(value, high[k])
+    return [b-a for a,b in zip(low, high)] if math.isfinite(low[0]) else None
+
+
+def image_size(doc, image):
+    if "bufferView" in image:
+        return at(doc["bufferViews"], image["bufferView"])["byteLength"]
+    prefix, _, data = image.get("uri", "").partition(",")
+    if prefix.startswith("data:") and prefix.endswith(";base64"):
+        return len(base64.b64decode(data, validate=True))
+    return None
+
+
+def safe_name(value, fallback):
+    if re.fullmatch(r"[\w .()-]{1,64}", value) and not re.search(
+            r"\d{7}|[A-Za-z0-9]{24}|password|secret|token", value, re.I):
+        return value
+    return fallback
+
+
+def summarize(doc):
+    meshes = doc.get("meshes", [])
+    accessors = doc.get("accessors", [])
+    vertices = triangles = 0
+    boxes = []
+    for mesh in meshes:
+        bounds = []
+        for p in mesh["primitives"]:
+            pos = at(accessors, p["attributes"]["POSITION"])
+            vertices += pos["count"]
+            n = at(accessors, p["indices"])["count"] if "indices" in p else pos["count"]
+            mode = p.get("mode", 4)
+            triangles += n//3 if mode == 4 else max(n-2, 0) if mode in (5,6) else 0
+            bounds.append(list(zip(pos["min"], pos["max"]))
+                          if "min" in pos and "max" in pos else None)
+        boxes.append(bounds)
+    animations = []
+    for i, anim in enumerate(doc.get("animations", []), 1):
+        times = [at(accessors, s["input"]) for s in anim["samplers"]]
+        duration = None
+        if times and all("min" in t and "max" in t for t in times):
+            duration = max(t["max"][0] for t in times)-min(t["min"][0] for t in times)
+        animations.append(dict(name=safe_name(anim.get("name", ""), f"Animation-{i}"),
+                               seconds=duration))
+    images = doc.get("images", [])
+    textures = doc.get("textures", [])
+    sources = set()
+    for texture in textures:
+        for obj in [texture, *texture.get("extensions", {}).values()]:
+            if "source" in obj:
+                sources.add(obj["source"])
+    sizes = [image_size(doc, at(images, i)) for i in sorted(sources)]
+    required = set(doc.get("extensionsRequired", []))
+    unknown = (required | set(doc.get("extensionsUsed", []))) - SUPPORTED
+    warnings = []
+    for ext in sorted(unknown):
+        label = "必須・読込失敗のおそれ" if ext in required else "任意・代替表現を確認"
+        warnings.append(f"Godot 4.7.2 対応一覧外（{label}） {safe_name(ext, 'unknown')}")
+    return dict(meshes=len(meshes), vertices=vertices, triangles=triangles,
+                textures=len(textures), texture_bytes=sum(s for s in sizes if s is not None),
+                unknown_image_sizes=sizes.count(None), animations=animations,
+                dimensions=dimensions(doc, boxes), warnings=warnings)
+
+
+def main():
+    parser = Parser(description="GLB 2.0のJSON要約とGodot拡張チェック")
+    parser.add_argument("input", type=Path)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--version", action="version", version="%(prog)s 1.0.0")
+    args = parser.parse_args()
+    try:
+        d = summarize(read_glb(args.input))
+        output = json.dumps(d, ensure_ascii=False, allow_nan=False)
+        if args.json:
+            print(output)
+        else:
+            print("メッシュ {meshes}  頂点 {vertices}  三角形 {triangles}".format(**d))
+            print("テクスチャ {textures}  既知 {texture_bytes} B  容量不明 {unknown_image_sizes} 画像".format(**d))
+            print("寸法 XYZ", d["dimensions"] or "不明")
+            print("アニメーション", len(d["animations"]))
+            for a in d["animations"]:
+                print(a["name"], a["seconds"] if a["seconds"] is not None else "不明", "秒")
+            for message in d["warnings"]:
+                print("警告", message)
+    except Exception:
+        fail("GLBを解析できません。形式・サイズ・参照先を確認してください")
+    return int(bool(d["warnings"]))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

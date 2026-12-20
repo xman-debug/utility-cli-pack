@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+class CLI(argparse.ArgumentParser):
+    def error(self, message):
+        fail('引数が不正です。--help を確認してください。', 2)
+
+
+def fail(message, code=1):
+    if '--json' in sys.argv[1:]:
+        print(json.dumps({'error': message}, ensure_ascii=False))
+    else:
+        print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+parser = CLI(allow_abbrev=False)
+parser.add_argument('input', type=Path)
+parser.add_argument('--json', action='store_true')
+parser.add_argument('--version', action='version', version='%(prog)s 1.0')
+
+import re
+from collections import Counter
+from html.parser import HTMLParser
+
+parser.add_argument('--budget', help='例 2MB / 1.5MiB / 500000')
+a = parser.parse_args()
+budget = None
+if a.budget:
+    m = re.fullmatch(r'(\d{1,15}(?:\.\d{1,9})?)(B|KIB|MIB|GIB|KB|MB|GB)?', a.budget.upper())
+    if not m:
+        parser.error('')
+    unit = m[2] or 'B'
+    from decimal import Decimal
+    budget = int(Decimal(m[1]) * (1024 if 'I' in unit else 1000)**'BKMG'.index(unit[0]))
+elif a.budget == '':
+    parser.error('')
+
+if not a.input.is_file():
+    fail('入力ファイルを確認してください。')
+try:
+    src = a.input.read_bytes().decode('latin1')
+except OSError:
+    fail('HTMLを読み込めません。')
+total = len(src)
+assets = []
+refs = []
+blocks = []
+data = re.compile(r'data:([\w.+-]+/[\w.+-]+)?(?:;[^;,\s"\'<>]*)*;base64,([a-z0-9+/=]+(?:[\r\n]+[a-z0-9+/=]+)*)', re.I | re.ASCII)
+css = re.compile(r'(?:url\(\s*|@import\s+)["\']?([^"\')\s]+)', re.I)
+known = set('image/png image/jpeg image/gif image/svg+xml image/webp image/avif audio/wav audio/mpeg audio/ogg video/mp4 video/webm font/woff font/woff2 font/ttf application/octet-stream application/wasm text/plain text/css'.split())
+
+
+def row(kind, line, size):
+    return dict(type=kind, line=line, bytes=size, percent=round(size*100/max(total, 1), 3))
+
+
+def reference(value, line, attr):
+    value = value.strip()
+    if value and not value.lower().startswith(('#', 'data:', 'javascript:', 'mailto:', 'tel:', 'blob:')):
+        scheme = re.match('https?:|//', value.lower())
+        refs.append(dict(line=line, attribute=attr, scheme=scheme[0] if scheme else 'local/other'))
+
+
+class Scan(HTMLParser):
+    def handle_starttag(self, tag, attrs):
+        line = self.getpos()[0]
+        for key, value in attrs:
+            if not value:
+                continue
+            if key in ('src', 'href', 'poster', 'xlink:href') or (tag == 'object' and key == 'data'):
+                reference(value, line, key)
+            if key == 'srcset':
+                for url in re.findall(r'(?:^|,)[ \t\n]*([^\s]+)', value):
+                    reference(url.rstrip(','), line, key)
+            if key == 'style':
+                for url in css.findall(value):
+                    reference(url, line, 'css')
+
+    def handle_data(self, value):
+        tag = self.cdata_elem
+        if tag in ('script', 'style'):
+            line = self.getpos()[0]
+            blocks.append(row(tag, line, len(value)))
+            if tag == 'style':
+                for url in css.findall(value):
+                    reference(url, line, 'css')
+
+
+scan = Scan(convert_charrefs=False)
+try:
+    scan.feed(src)
+    scan.close()
+except (AssertionError, ValueError):
+    fail('HTMLを解析できません。')
+pos, line = 0, 1
+for match in data.finditer(src):
+    line += src.count('\n', pos, match.start())
+    pos = match.start()
+    mime = (match[1] or 'text/plain').lower()
+    item = row(mime if mime in known else 'other', line, match.end()-pos)
+    item['base64_bytes'] = len(match[2])
+    assets.append(item)
+over = max(0, total-budget) if budget is not None else 0
+rank = sorted(assets+blocks, key=lambda x: -x['bytes'])
+result = dict(total_bytes=total, budget_bytes=budget, over_bytes=over,
+              assets=assets, asset_count=len(assets), counts=Counter(x['type'] for x in assets),
+              references=refs, candidates=rank,
+              **{t+'_bytes': sum(x['bytes'] for x in blocks if x['type']==t) for t in ('script','style')})
+if a.json:
+    print(json.dumps(result))
+else:
+    print(f"総量 {total} B / script {result['script_bytes']} B / style {result['style_bytes']} B / 超過 {over} B")
+    print('埋込', len(assets), '件', dict(result['counts']))
+    print('削減候補（重複あり）')
+    for x in rank:
+        print(x['type'], x['line'], '行', x['bytes'], 'B', x['percent'], '%')
+    for x in refs:
+        print('参照', x['line'], '行', x['attribute'], x['scheme'])
+sys.exit(int(over > 0))

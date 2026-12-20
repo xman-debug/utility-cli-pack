@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+class CLI(argparse.ArgumentParser):
+    def error(self, message):
+        fail('引数が不正です。--help を確認してください。', 2)
+
+
+def fail(message, code=1):
+    if '--json' in sys.argv[1:]:
+        print(json.dumps({'error': message}, ensure_ascii=False))
+    else:
+        print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+parser = CLI(allow_abbrev=False)
+parser.add_argument('input', type=Path)
+parser.add_argument('--json', action='store_true')
+parser.add_argument('--version', action='version', version='%(prog)s 1.0')
+
+import os
+import re
+import shlex
+import subprocess
+import tempfile
+from fractions import Fraction
+
+parser.add_argument('--fix', nargs='?', const='', metavar='OUT.mp4', help='別名変換と再検査')
+parser.add_argument('--force', action='store_true', help='既存出力の置換を許可')
+a = parser.parse_args()
+if a.force and a.fix is None:
+    parser.error('')
+source = a.input.absolute()
+if not source.is_file():
+    fail('入力ファイルを確認してください。')
+opts = ['-protocol_whitelist', 'file', '-f', 'mov', '-i']
+
+
+def inspect(path):
+    p = subprocess.run(['ffprobe', '-v', 'trace', '-show_entries',
+        'stream=codec_type,codec_name,width,height,pix_fmt,avg_frame_rate:stream_disposition=attached_pic:format_tags=major_brand',
+        '-of', 'json', *opts, path], capture_output=True, check=True)
+    obj = json.loads(p.stdout)
+    streams = obj['streams']
+    v = next(s for s in streams if s['codec_type']=='video' and not s['disposition']['attached_pic'])
+    audio = [s.get('codec_name','unknown') for s in streams if s['codec_type']=='audio']
+    boxes = re.findall(rb"\] type:'(moov|mdat)' parent:'root' sz:", p.stderr)
+    fast = boxes[:2] == [b'moov', b'mdat']
+    try:
+        fps = float(Fraction(v['avg_frame_rate']))
+    except (ValueError, ZeroDivisionError):
+        fps = 0
+    w,h = v['width'],v['height']
+    long, short = max(w,h), min(w,h)
+    issues = []
+    if obj.get('format',{}).get('tags',{}).get('major_brand','').startswith(('qt','3g')):
+        issues.append('MP4へ格納')
+    if v.get('codec_name')!='h264':
+        issues.append('H.264へ変換')
+    if v.get('pix_fmt')!='yuv420p':
+        issues.append('yuv420pへ変換')
+    if not fast:
+        issues.append('faststart未確認')
+    if not 0 < fps <= 60:
+        issues.append('平均fps不明または60超')
+    if long>1920 or short>1080 or w%2 or h%2 or short<2:
+        issues.append('解像度・偶数寸法を確認')
+    if any(c!='aac' for c in audio):
+        issues.append('音声をAACへ変換')
+    return dict(video=v.get('codec_name'), pixel_format=v.get('pix_fmt'), faststart=fast,
+                fps=fps, width=w, height=h, audio=audio, issues=issues)
+
+
+def run():
+    before = inspect(source)
+    vf = "scale=min(1920\\,iw):min(1920\\,ih):force_original_aspect_ratio=decrease:force_divisible_by=2"
+    vf += ",scale=if(gte(iw\\,ih)\\,-2\\,min(iw\\,1080)):if(gte(iw\\,ih)\\,min(ih\\,1080)\\,-2)"
+    if not 0 < before['fps'] <= 60:
+        vf += ',fps=30'
+    head = ['ffmpeg','-nostdin','-v','error','-n',*opts]
+    tail = ['-map','0:V:0','-map','0:a:0?', '-map_metadata','-1','-map_chapters','-1',
+            '-vf',vf,'-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac','-ac','2',
+            '-ar','48000','-movflags','+faststart']
+    result = dict(before=before, command=shlex.join(head+['input.mp4']+tail+['output.mp4']))
+    if a.fix is not None:
+        out = Path(a.fix).absolute() if a.fix else source.with_suffix('.fixed.mp4')
+        if out.suffix.lower()!='.mp4':
+            parser.error('')
+        if out.is_symlink() or (out.exists() and (out.samefile(source) or not a.force or not out.is_file())):
+            fail('出力先が入力と同一、リンク、または既存です。別名を指定してください。')
+        with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+            dest = Path(tmp)/'converted.mp4'
+            subprocess.run(head+[source]+tail+[dest], capture_output=True, check=True)
+            result['after'] = inspect(dest)
+            if not result['after']['issues']:
+                (os.replace if a.force else os.link)(dest,out)
+    if a.json:
+        print(json.dumps(result, ensure_ascii=False))
+    else:
+        for key,title in [('before','入力'),('after','変換後')]:
+            if key in result:
+                x = result[key]
+                print(title, x['video'], x['pixel_format'], x['width'],'x',x['height'],
+                      x['fps'],'fps / faststart',x['faststart'],'/ 音声',x['audio'] or 'なし')
+                print('、'.join(x['issues']) or '基準内')
+        print('変換例', result['command'])
+    return int(bool(result.get('after',before)['issues']))
+
+
+try:
+    sys.exit(run())
+except (OSError, ValueError, KeyError, StopIteration, subprocess.SubprocessError):
+    fail('MP4の検査・変換に失敗しました。映像、出力先、FFmpegを確認してください。')

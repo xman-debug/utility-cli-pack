@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        fail("引数が不正です。--help を参照してください", 2)
+
+
+def fail(message, code=1):
+    if "--json" in sys.argv:
+        print(json.dumps({"error": message}, ensure_ascii=False))
+    else:
+        print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+import warnings
+from PIL import Image
+
+warnings.simplefilter("error", Image.DecompressionBombWarning)
+warnings.simplefilter("ignore", UserWarning)
+
+
+def write_outputs(args, files):
+    out = args.out
+    out.mkdir(parents=True, exist_ok=True)
+    for name in files:
+        path = out / name
+        if path.is_symlink() or (path.exists() and (
+                not args.force or not path.is_file() or path.samefile(args.input))):
+            fail("出力先が既存ファイルまたは入力と競合します")
+    for name, value in files.items():
+        with (out / name).open("wb" if args.force else "xb") as stream:
+            if isinstance(value, str):
+                stream.write(value.encode("utf-8"))
+            else:
+                frame = args.image.crop(value)
+                frame.info.clear()
+                frame.save(stream, "PNG")
+
+
+def runs(values):
+    start = None
+    for i, active in enumerate([*values, 0]):
+        if active and start is None:
+            start = i
+        elif not active and start is not None:
+            yield start, i
+            start = None
+
+
+def boxes(args):
+    w, h = args.image.size
+    if args.grid:
+        cols, rows = args.grid
+        if min(cols, rows) < 1:
+            fail("列数と行数は正の整数です", 2)
+        if w % cols or h % rows:
+            fail("画像を指定格子で等分できません")
+        dx, dy = w // cols, h // rows
+        for y in range(0, h, dy):
+            for x in range(0, w, dx):
+                yield x, y, x + dx, y + dy
+    else:
+        alpha = args.image.getchannel("A")
+        for y, bottom in runs(alpha.getprojection()[1]):
+            band = alpha.crop((0, y, w, bottom))
+            for x, right in runs(band.getprojection()[0]):
+                yield x, y, right, bottom
+
+
+def build(args):
+    frames, files = [], {}
+    for i, box in enumerate(boxes(args), 1):
+        x, y, r, b = box
+        if args.trim:
+            bounds = args.image.crop(box).getchannel("A").getbbox()
+            if bounds:
+                l, t, right, bottom = bounds
+                x, y, r, b = x+l, y+t, x+right, y+bottom
+        name = f"frame-{i:04d}.png"
+        files[name] = x, y, r, b
+        frames.append(dict(file=name, x=x, y=y, width=r-x, height=b-y))
+    if not frames:
+        fail("不透明部分がありません")
+    data = dict(size=args.image.size, frames=frames)
+    files["atlas.json"] = json.dumps(data, indent=2)
+    return data, files
+
+
+def main():
+    parser = Parser(description="シートを連番PNGと座標JSONに分割")
+    parser.add_argument("input", type=Path)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--version", action="version", version="%(prog)s 1.0.0")
+    parser.add_argument("-o", "--out", required=True, type=Path, help="出力ディレクトリ")
+    parser.add_argument("--force", action="store_true", help="同名の出力を上書き")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--grid", type=int, nargs=2, metavar=("COLS", "ROWS"))
+    mode.add_argument("--auto", action="store_true", help="全透明の行と列で分割")
+    parser.add_argument("--trim", action="store_true", help="各枠の透明余白を除去")
+    args = parser.parse_args()
+    try:
+        with Image.open(args.input) as source:
+            args.image = source.convert("RGBA")
+        result, files = build(args)
+        write_outputs(args, files)
+        print(json.dumps(result, ensure_ascii=False) if args.json else
+              f"{len(files)} ファイルを保存しました")
+    except Exception:
+        fail("画像の読込または出力に失敗しました。形式・容量・権限を確認してください")
+
+
+if __name__ == "__main__":
+    main()
+

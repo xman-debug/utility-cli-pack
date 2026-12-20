@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+class CLI(argparse.ArgumentParser):
+    def error(self, message):
+        fail('引数が不正です。--help を確認してください。', 2)
+
+
+def fail(message, code=1):
+    if '--json' in sys.argv[1:]:
+        print(json.dumps({'error': message}, ensure_ascii=False))
+    else:
+        print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+parser = CLI(allow_abbrev=False)
+parser.add_argument('input', type=Path)
+parser.add_argument('--json', action='store_true')
+parser.add_argument('--version', action='version', version='%(prog)s 1.0')
+
+import math
+import struct
+import subprocess
+
+a = parser.parse_args()
+if not a.input.is_file():
+    fail('入力ファイルを確認してください。')
+
+
+def dbfs(value: float):
+    return None if value <= 0 else round(20 * math.log10(value), 2)
+
+
+def measure():
+    opts = ['-v','error','-protocol_whitelist','file','-format_whitelist','wav,mp3,ogg',
+            '-i', a.input.absolute()]
+    probe = subprocess.run(['ffprobe', *opts, '-select_streams','a:0',
+        '-show_entries','stream=sample_rate,channels','-of','json'], check=True, capture_output=True)
+    stream = json.loads(probe.stdout)['streams'][0]
+    rate, channels = int(stream['sample_rate']), stream['channels']
+    frame = struct.Struct('<'+'f'*channels)
+    count = last = 0
+    first = None
+    peak = energy = 0.0
+    with subprocess.Popen(['ffmpeg','-nostdin','-xerror',*opts,'-map','0:a:0',
+                           '-f','f32le','pipe:1'],stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as proc:
+        while raw := proc.stdout.read(8192*frame.size):
+            for samples in frame.iter_unpack(raw):
+                level = max(map(abs, samples))
+                peak = max(peak, level)
+                energy += sum(x*x for x in samples)
+                if level >= 0.001:
+                    if first is None:
+                        first = count
+                    last = count+1
+                count += 1
+    if proc.returncode or not count or not math.isfinite(energy):
+        fail('音声を最後まで復号できません。')
+    clipping = peak >= 32767/32768
+    issues = []
+    if clipping:
+        issues.append('クリッピング疑い')
+    if first is None:
+        issues.append('全区間が無音域')
+    return dict(sample_rate=rate, channels=channels, duration_sec=count/rate,
+                peak_dbfs=dbfs(peak), rms_dbfs=dbfs(math.sqrt(energy/(count*channels))),
+                clipping=clipping, leading_silence_sec=(count if first is None else first)/rate,
+                trailing_silence_sec=(count-last)/rate, issues=issues)
+
+
+try:
+    r = measure()
+except (OSError, subprocess.SubprocessError, KeyError, IndexError, ValueError, struct.error):
+    fail('音声の形式、入力ファイル、FFmpegを確認してください。')
+if a.json:
+    print(json.dumps(r, ensure_ascii=False))
+else:
+    print(f"{r['duration_sec']:.4f} 秒 / {r['sample_rate']} Hz / {r['channels']} ch")
+    for key,label in [('peak_dbfs','ピーク'),('rms_dbfs','RMS')]:
+        print(label, r[key] if r[key] is not None else '-∞', 'dBFS')
+    print(f"無音 先頭 {r['leading_silence_sec']:.4f} 秒 / 末尾 {r['trailing_silence_sec']:.4f} 秒")
+    print('クリッピング疑い', 'あり' if r['clipping'] else 'なし')
+    if '全区間が無音域' in r['issues']:
+        print('全区間が無音域')
+sys.exit(int(bool(r['issues'])))

@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+import argparse
+import json
+import sys
+from pathlib import Path
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        fail("引数が不正です。--help を参照してください", 2)
+
+
+def fail(message, code=1):
+    if "--json" in sys.argv:
+        print(json.dumps({"error": message}, ensure_ascii=False))
+    else:
+        print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+import warnings
+from PIL import Image
+
+warnings.simplefilter("error", Image.DecompressionBombWarning)
+warnings.simplefilter("ignore", UserWarning)
+
+
+def write_outputs(args, files):
+    out = args.out
+    out.mkdir(parents=True, exist_ok=True)
+    for name in files:
+        path = out / name
+        if path.is_symlink() or (path.exists() and (
+                not args.force or not path.is_file() or path.samefile(args.input))):
+            fail("出力先が既存ファイルまたは入力と競合します")
+    for name, value in files.items():
+        with (out / name).open("wb" if args.force else "xb") as stream:
+            if isinstance(value, str):
+                stream.write(value.encode("utf-8"))
+            else:
+                frame = args.image.crop(value)
+                frame.info.clear()
+                frame.save(stream, "PNG")
+
+
+def linear(channel):
+    v = channel / 255
+    return v / 12.92 if v <= .04045 else ((v + .055) / 1.055) ** 2.4
+
+
+def build(args):
+    if not 1 <= args.colors <= 256:
+        fail("色数は1〜256です", 2)
+    im = args.image
+    im.thumbnail((1024, 1024), Image.Resampling.NEAREST)
+    pixels = [p[:3] for p in im.getdata() if p[3]]
+    if not pixels:
+        fail("可視画素がありません")
+    strip = Image.new("RGB", (len(pixels), 1))
+    strip.putdata(pixels)
+    counts = strip.quantize(args.colors).convert("RGB").getcolors()
+    colors, rows, variables, rules = [], [], [], []
+    for i, (count, rgb) in enumerate(sorted(counts, reverse=True), 1):
+        y = sum(c*w for c, w in zip(map(linear, rgb), (.2126, .7152, .0722)))
+        light = round((min(rgb)+max(rgb))*50/255, 2)
+        white, black = round(1.05/(y+.05), 2), round((y+.05)/.05, 2)
+        name, value = f"--color-{i}", "#%02X%02X%02X" % rgb
+        colors.append(dict(variable=name, hex=value, lightness=light,
+                           luminance=round(y, 6), white=white, black=black))
+        variables.append(f"  {name}: {value};")
+        rules.append(f".chip-{i} {{ background: var({name}); }}")
+        rows.append(f"""<article><div class="chip-{i}"></div>
+<section><h2><code>{name}</code> <strong>{value}</strong></h2>
+<p>明度 {light:g}% · 相対輝度 {y:.4f}</p>
+白背景 {white:.2f}:1　黒背景 {black:.2f}:1</section></article>""")
+    css = ":root {\n" + "\n".join(variables) + "\n}\n"
+    html = """<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>主要色とコントラスト</title><style>
+body{max-width:42rem;margin:auto;padding:5vw;background:#f6f5f0;color:#20252a;font:15px/1.6 system-ui}
+h1{font-size:24px;margin:0}article{display:flex;gap:16px;padding:14px 0;border-top:1px solid #cbc9c4}
+div{width:20%;border-radius:8px;box-shadow:inset 0 0 0 1px #0002}
+h2{margin:0;font-size:16px}code{font-size:14px}strong{margin-left:8px}p{margin:4px 0;color:#51565c}
+""" + css + "\n".join(rules) + """</style></head><body><main><h1>主要色</h1><p>出現頻度順 · 文字色のコントラスト比</p>
+""" + "\n".join(rows) + "</main></body></html>"
+    return {"colors": colors}, {"palette.css": css, "palette.html": html}
+
+
+def main():
+    parser = Parser(description="主要色をCSSとHTMLに保存")
+    parser.add_argument("input", type=Path)
+    parser.add_argument("--json", action="store_true")
+    parser.add_argument("--version", action="version", version="%(prog)s 1.0.0")
+    parser.add_argument("-o", "--out", required=True, type=Path, help="出力ディレクトリ")
+    parser.add_argument("--force", action="store_true", help="同名の出力を上書き")
+    parser.add_argument("-n", "--colors", type=int, default=6, help="最大色数（既定6）")
+    args = parser.parse_args()
+    try:
+        with Image.open(args.input) as source:
+            args.image = source.convert("RGBA")
+        result, files = build(args)
+        write_outputs(args, files)
+        print(json.dumps(result, ensure_ascii=False) if args.json else
+              f"{len(files)} ファイルを保存しました")
+    except Exception:
+        fail("画像の読込または出力に失敗しました。形式・容量・権限を確認してください")
+
+
+if __name__ == "__main__":
+    main()
+
